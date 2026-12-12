@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""ประกอบคลิปตัวอย่างสั้น ๆ หลายแบบจากชุดภาพเดียวกัน เพื่อให้ทีมเทียบแนวทางตัดต่อ
+
+    python3 tools/sample_build.py 01 --deps <pylib ที่มี edge_tts> --fonts <โฟลเดอร์ Sarabun-*.ttf> [--variant A|B|AB] [--music ไฟล์เพลง]
+
+อ่าน episodes/EPNN/sample/shots.json  ภาพจาก episodes/EPNN/sample/img/<id>.(png|jpg|webp)
+ผลลัพธ์ → episodes/EPNN/sample/out/EPNN_sample_A.mp4, _B.mp4
+
+  A = แบบเดิมของ render_draft.py: 1 ภาพต่อคิว ซูมเข้าอย่างเดียว ตัดชนทื่อ ๆ เสียงตัวละครดัน pitch ดนตรีสังเคราะห์
+  B = ตัดต่อใหม่: ช็อตถี่ขึ้น (ครอปภาพเดิมเป็นภาพใกล้) การเคลื่อนกล้องหลายแบบ ภาพเลื่อนซ้อน (crossfade)
+      ปรับโทนอุ่น + เกรน + ขอบมืด + พื้นผิวกระดาษ ไฟกะพริบในฉากเตาไฟ โทนซีเปียในฉากย้อนความจำ
+      เสียงบรรยาย Niwat ไม่ดัน pitch เว้นจังหวะตาม "…" บทพูดผู้หญิงใช้ Premwadee ไตเติลตัวอักษร
+      ดนตรี: ถ้าให้ --music จะผสมและลดเสียงอัตโนมัติเมื่อมีบรรยาย ไม่งั้นใช้เสียงบรรยากาศเบา ๆ แทน
+
+ภาพที่ยังไม่มีจะใช้กรอบข้อความแทน (เพื่อทดสอบจังหวะ)
+"""
+import argparse, asyncio, hashlib, json, math, os, random, re, struct, subprocess, sys, wave
+
+ap = argparse.ArgumentParser()
+ap.add_argument("ep"); ap.add_argument("--deps", required=True); ap.add_argument("--fonts", required=True)
+ap.add_argument("--variant", default="AB"); ap.add_argument("--music", default=None)
+ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
+A = ap.parse_args()
+sys.path.insert(0, A.deps)
+import edge_tts
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+EP = f"{int(A.ep):02d}"
+SD = os.path.join(ROOT, "episodes", f"EP{EP}", "sample")
+IMG = A.img or os.path.join(SD, "img")
+OUT = os.path.join(SD, "out"); WORK = os.path.join(OUT, "_work")
+os.makedirs(WORK, exist_ok=True)
+SHOTS = json.load(open(os.path.join(SD, "shots.json"), encoding="utf-8"))
+W, H, FPS, SR = 1920, 1080, 25, 24000
+XF = 0.6  # ความยาว crossfade ของแบบ B (วินาที)
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("ffmpeg error:\n" + " ".join(cmd)[:400] + "\n" + r.stderr[-2500:])
+
+# ------------------------------------------------------------------ เสียงพากย์
+VOICE_A = {"บรรยาย": ("th-TH-NiwatNeural", "-12%", "-2Hz"), "แม่": ("th-TH-PremwadeeNeural", "-14%", "-12Hz"),
+           "พี่มวล": ("th-TH-PremwadeeNeural", "-2%", "+12Hz"), "หนุ่ย": ("th-TH-NiwatNeural", "-2%", "+38Hz")}
+NARR_B = ("th-TH-NiwatNeural", "-10%", "+0Hz")
+FEMALE_B = ("th-TH-PremwadeeNeural", "-6%", "+0Hz")
+FEMALE = {"แม่", "พี่มวล", "อาข่วง", "พี่เรียม"}
+
+def clean(t): return re.sub(r'["“”]', "", t).strip()
+
+async def tts(text, voice, rate, pitch):
+    key = hashlib.sha1(repr((text, voice, rate, pitch)).encode()).hexdigest()[:16]
+    mp3, wav = f"{WORK}/{key}.mp3", f"{WORK}/{key}.wav"
+    if not os.path.exists(wav):
+        for attempt in range(6):  # บริการ edge-tts ตัดการเชื่อมต่อเป็นพัก ๆ
+            try:
+                await edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).save(mp3); break
+            except Exception:
+                if attempt == 5: raise
+                await asyncio.sleep(3 * (attempt + 1))
+        run(["ffmpeg", "-y", "-i", mp3, "-ac", "1", "-ar", str(SR), wav])
+    with wave.open(wav) as w: return w.readframes(w.getnframes())
+
+def silence(sec): return b"\x00\x00" * int(sec * SR)
+def dur(pcm): return len(pcm) / 2 / SR
+
+async def narration(variant):
+    """คืน (pcm, [ (start, end) ต่อจังหวะ ])"""
+    pcm, spans, t = b"", [], 0.6
+    pcm += silence(0.6)
+    prev_sec = None
+    for b in SHOTS["beats"]:
+        gap = 0.4 if variant == "A" else (1.0 if prev_sec is not None and b["sec"] != prev_sec else 0.55)
+        if prev_sec is not None: pcm += silence(gap); t += gap
+        start = t
+        if variant == "A":
+            v = VOICE_A.get(b["who"], VOICE_A["บรรยาย"])
+            seg = await tts(clean(b["text"]), *v)
+        else:
+            v = FEMALE_B if b["who"] in FEMALE else NARR_B
+            parts = [p.strip() for p in clean(b["text"]).split("…") if p.strip()]
+            seg = b""
+            for i, p in enumerate(parts):
+                if i: seg += silence(0.45)  # หยุดหายใจตรง "…"
+                seg += await tts(p, *v)
+        pcm += seg; t += dur(seg)
+        if b.get("tail") and variant == "B": pcm += silence(b["tail"]); t += b["tail"]
+        spans.append((start, t)); prev_sec = b["sec"]
+    pcm += silence(1.5); t += 1.5
+    return pcm, spans, t
+
+def write_wav(path, pcm):
+    with wave.open(path, "wb") as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(pcm)
+
+def music_pad(total):
+    """ดนตรีสังเคราะห์แบบเดิม (แบบ A)"""
+    notes = [220.0, 261.63, 329.63, 392.0]; n = int(total * SR); out = bytearray()
+    for i in range(n):
+        t = i / SR; env = 0.5 + 0.5 * math.sin(2 * math.pi * t / 12)
+        s = sum(math.sin(2 * math.pi * f * t) for f in notes) / len(notes)
+        out += struct.pack("<h", int(1800 * env * s))
+    return bytes(out)
+
+# ------------------------------------------------------------------ ภาพ
+def find_img(sid):
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        p = os.path.join(IMG, f"{sid}.{ext}")
+        if os.path.exists(p): return p
+    return None
+
+def placeholder(sid):
+    p = f"{WORK}/ph_{sid}.png"
+    if os.path.exists(p): return p
+    random.seed(sid)
+    base = [random.randint(60, 160) for _ in range(3)]
+    im = Image.new("RGB", (W, H), tuple(base)); d = ImageDraw.Draw(im)
+    for i in range(0, W, 160): d.line([(i, 0), (i + 400, H)], fill=tuple(min(255, c + 25) for c in base), width=6)
+    f = ImageFont.truetype(os.path.join(A.fonts, "Sarabun-Bold.ttf"), 120)
+    d.text((W / 2, H / 2), f"ภาพ {sid}", font=f, fill=(255, 255, 255), anchor="mm")
+    f2 = ImageFont.truetype(os.path.join(A.fonts, "Sarabun-Regular.ttf"), 40)
+    d.text((W / 2, H / 2 + 110), "(รอภาพจากทีม)", font=f2, fill=(240, 240, 240), anchor="mm")
+    im.save(p); return p
+
+def image_path(sid): return find_img(sid) or placeholder(sid)
+
+def paper_texture():
+    p = f"{WORK}/paper.png"
+    if os.path.exists(p): return p
+    random.seed(7)
+    small = Image.effect_noise((W // 4, H // 4), 40).filter(ImageFilter.GaussianBlur(1.2)).resize((W, H))
+    fine = Image.effect_noise((W, H), 18)
+    tex = Image.blend(small, fine, 0.35).point(lambda v: 200 + (v - 128) * 0.35)
+    Image.merge("RGB", (tex, tex.point(lambda v: v - 4), tex.point(lambda v: v - 14))).save(p)
+    return p
+
+def zoompan(move, frames, focus=(0.5, 0.5)):
+    D = max(frames - 1, 1); fx, fy = focus
+    cx = f"(iw-iw/zoom)*{fx}"; cy = f"(ih-ih/zoom)*{fy}"
+    if move == "push":   z, x, y = f"1.0+0.14*on/{D}", cx, cy
+    elif move == "pull": z, x, y = f"1.14-0.14*on/{D}", cx, cy
+    elif move == "pan-r": z, x, y = "1.15", f"(iw-iw/zoom)*on/{D}", cy
+    elif move == "pan-l": z, x, y = "1.15", f"(iw-iw/zoom)*(1-on/{D})", cy
+    elif move == "tilt-up": z, x, y = "1.15", cx, f"(ih-ih/zoom)*(1-on/{D})"
+    else: z, x, y = f"1.03+0.03*on/{D}", cx, cy  # hold: ขยับน้อยมาก
+    return f"zoompan=z='{z}':x='{x}':y='{y}':d={frames}:s={W}x{H}:fps={FPS}"
+
+def render_clip(path, out, seconds, move, focus=(0.5, 0.5), crop=None, fx=None, grade=False):
+    frames = max(int(round(seconds * FPS)), 2)
+    vf = []
+    if crop:
+        x, y, w, h = crop
+        vf.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
+    # ขยาย 3 เท่าก่อน zoompan เพื่อให้การเคลื่อนลื่น ไม่สั่น
+    vf.append(f"scale={W*3}:{H*3}:force_original_aspect_ratio=increase,crop={W*3}:{H*3}")
+    vf.append(zoompan(move, frames, focus))
+    if grade:
+        vf.append("eq=saturation=0.92:contrast=1.04:gamma=1.02,colorbalance=rs=0.04:gs=0.01:bs=-0.04")
+        if fx == "sepia":
+            vf.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=saturation=0.8")
+        if fx == "flicker":
+            vf.append("eq=brightness='0.025*sin(2*PI*t*1.3)+0.015*sin(2*PI*t*4.7)':eval=frame")
+    vf.append("format=yuv420p")
+    run(["ffmpeg", "-y", "-loop", "1", "-i", path, "-vf", ",".join(vf), "-frames:v", str(frames),
+         "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", out])
+
+# ------------------------------------------------------------------ ซับ
+def chunk(text, maxlen=44):
+    words, lines, cur = re.split(r"(\s+)", text), [], ""
+    for w in words:
+        if len(cur) + len(w) > maxlen and cur.strip(): lines.append(cur.strip()); cur = ""
+        cur += w
+    if cur.strip(): lines.append(cur.strip())
+    return lines
+
+def ts(t): return f"{int(t//3600)}:{int(t%3600//60):02d}:{t%60:05.2f}"
+
+def write_ass(path, spans, variant, titles):
+    if variant == "A":
+        style = "Style: Sub,Sarabun SemiBold,46,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,3,2,0,2,80,80,50,1"
+    else:
+        style = "Style: Sub,Sarabun SemiBold,50,&H00F4F8FF,&H000000FF,&H00141A24,&H96000000,0,0,0,0,100,100,0.5,0,1,2.2,1.5,2,160,160,70,1"
+    lines = ["[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "", "[V4+ Styles]",
+             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+             style,
+             "Style: Title,Sarabun Bold,110,&H00FFFFFF,&H000000FF,&H003A2A1A,&H64000000,1,0,0,0,100,100,2,0,1,3,3,8,80,80,190,1",
+             "Style: Sub2,Sarabun SemiBold,52,&H00E8F2FF,&H000000FF,&H003A2A1A,&H64000000,0,0,0,0,100,100,1,0,1,2,2,8,80,80,330,1",
+             "Style: Tag,Sarabun SemiBold,26,&H80FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,9,40,40,30,1",
+             "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    total = spans[-1][1] + 1.5
+    lines.append(f"Dialogue: 1,{ts(0)},{ts(total)},Tag,,0,0,0,,ตัวอย่างแบบ {variant} · ภาพและเสียงชั่วคราว")
+    for b, (s, e) in zip(SHOTS["beats"], spans):
+        if b.get("title") or any(sh.get("title") for sh in b.get("b", [])):
+            pass
+        speak_end = e - (b.get("tail", 0) if variant == "B" else 0)
+        parts = chunk(clean(b["text"]).replace("…", "… "))
+        n = sum(len(p) for p in parts) or 1; t = s
+        for p in parts:
+            d = (speak_end - s) * len(p) / n
+            lines.append(f"Dialogue: 0,{ts(t)},{ts(t + d)},Sub,,0,0,0,,{p}"); t += d
+    for (s, e, t1, t2) in titles:
+        lines.append(f"Dialogue: 2,{ts(s)},{ts(e)},Title,,0,0,0,,{{\\fad(900,900)}}{t1}")
+        lines.append(f"Dialogue: 2,{ts(s + 0.6)},{ts(e)},Sub2,,0,0,0,,{{\\fad(900,900)}}{t2}")
+    open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+
+# ------------------------------------------------------------------ ประกอบ
+async def build(variant):
+    print(f"== แบบ {variant}: สังเคราะห์เสียง…", flush=True)
+    pcm, spans, total = await narration(variant)
+    narr = f"{WORK}/narr_{variant}.wav"; write_wav(narr, pcm)
+
+    # วางช็อตบนไทม์ไลน์
+    shots = []
+    beats = SHOTS["beats"]
+    for i, (b, (s, e)) in enumerate(zip(beats, spans)):
+        end = spans[i + 1][0] if i + 1 < len(beats) else total
+        if i == 0: s = 0.0
+        if variant == "A":
+            shots.append({"img": b["a"], "move": "push", "s": s, "e": end})
+            continue
+        lst = b["b"]; ws = sum(sh.get("w", 1) for sh in lst); t = s
+        for sh in lst:
+            d = (end - s) * sh.get("w", 1) / ws
+            shots.append({**sh, "s": t, "e": t + d}); t += d
+    # A: ภาพเดียวกันติดกัน → รวมเป็นช็อตเดียว (แบบเดิม)
+    if variant == "A":
+        merged = []
+        for sh in shots:
+            if merged and merged[-1]["img"] == sh["img"]: merged[-1]["e"] = sh["e"]
+            else: merged.append(sh)
+        shots = merged
+
+    print(f"   {len(shots)} ช็อต, ยาว {total:.1f} วินาที — เรนเดอร์ภาพ…", flush=True)
+    clips, titles = [], []
+    for k, sh in enumerate(shots):
+        d = sh["e"] - sh["s"] + (XF if variant == "B" and k < len(shots) - 1 else 0)
+        src = image_path(sh["img"])
+        args = (round(d, 3), sh.get("move", "push"), tuple(sh.get("focus", (0.5, 0.5))), sh.get("crop"), sh.get("fx"), variant == "B")
+        sig = hashlib.sha1(repr((src, os.path.getmtime(src), args)).encode()).hexdigest()[:12]
+        out = f"{WORK}/clip_{sig}.mp4"  # จำคลิปไว้: เปลี่ยนภาพหรือค่าใดค่าหนึ่ง จะเรนเดอร์ใหม่เฉพาะช็อตนั้น
+        if not os.path.exists(out):
+            render_clip(src, out, args[0], args[1], args[2], args[3], args[4], grade=args[5])
+        clips.append((out, d))
+        if sh.get("title"): titles.append((sh["s"] + 0.8, sh["e"] - 0.3, *sh["title"]))
+
+    video = f"{WORK}/video_{variant}.mp4"
+    if variant == "A":
+        lst = f"{WORK}/clips_A.txt"
+        open(lst, "w").write("".join(f"file '{os.path.basename(c)}'\n" for c, _ in clips))
+        run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", video])
+    else:
+        inputs, fc, off, last = [], [], 0.0, "0:v"
+        for c, _ in clips: inputs += ["-i", c]
+        for k in range(1, len(clips)):
+            off += clips[k - 1][1] - XF
+            lab = f"x{k}"
+            fc.append(f"[{last}][{k}:v]xfade=transition=fade:duration={XF}:offset={off:.3f}[{lab}]")
+            last = lab
+        fc.append(f"[{last}]fade=t=in:st=0:d=1.0,fade=t=out:st={total - 1.2:.3f}:d=1.2[v]")
+        run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(fc), "-map", "[v]",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", video])
+
+    # เสียงประกอบ
+    mix = f"{WORK}/mix_{variant}.wav"
+    if variant == "A":
+        pad = f"{WORK}/pad_{variant}.wav"; write_wav(pad, music_pad(total))
+        run(["ffmpeg", "-y", "-i", narr, "-i", pad, "-filter_complex",
+             "[1:a]volume=0.35[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]", "-map", "[a]", mix])
+    elif A.music:
+        run(["ffmpeg", "-y", "-i", narr, "-stream_loop", "-1", "-i", A.music, "-filter_complex",
+             f"[1:a]aresample={SR},aformat=channel_layouts=mono,volume=0.32,afade=t=in:d=2,afade=t=out:st={total-3:.2f}:d=3[m];"
+             "[m][0:a]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=600[md];"
+             "[0:a][md]amix=inputs=2:duration=first:normalize=0[a]", "-map", "[a]", "-t", f"{total:.2f}", mix])
+    else:
+        # ไม่มีเพลง: เสียงบรรยากาศ (ลมเบา ๆ) ให้ไม่เงียบสนิท
+        run(["ffmpeg", "-y", "-i", narr, "-f", "lavfi", "-t", f"{total:.2f}", "-i",
+             f"anoisesrc=color=brown:amplitude=0.05:sample_rate={SR}", "-filter_complex",
+             "[1:a]lowpass=f=500,volume=0.5,afade=t=in:d=2[n];[0:a][n]amix=inputs=2:duration=first:normalize=0[a]",
+             "-map", "[a]", mix])
+
+    ass = f"{WORK}/subs_{variant}.ass"; write_ass(ass, spans, variant, titles)
+    final = os.path.join(OUT, f"EP{EP}_sample_{variant}.mp4")
+    vf = f"ass={os.path.basename(ass)}:fontsdir={A.fonts}"
+    cmd = ["ffmpeg", "-y", "-i", os.path.basename(video), "-i", os.path.basename(mix)]
+    if variant == "B":
+        cmd += ["-loop", "1", "-i", "paper.png"]; paper_texture()
+        fcx = (f"[2:v]format=gbrp,scale={W}:{H}[p];[0:v]format=gbrp[v0];"
+               f"[v0][p]blend=all_mode=multiply:all_opacity=0.35,vignette=PI/5,noise=alls=3:allf=t,format=yuv420p,{vf}[v]")
+        cmd += ["-filter_complex", fcx, "-map", "[v]", "-map", "1:a"]
+    else:
+        cmd += ["-vf", vf, "-map", "0:v", "-map", "1:a"]
+    cmd += ["-shortest", "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart", final]
+    cwd = os.getcwd(); os.chdir(WORK)
+    try: run(cmd)
+    finally: os.chdir(cwd)
+    missing = sorted({sh["img"] for sh in shots if not find_img(sh["img"])})
+    print(f"   ✓ {os.path.relpath(final, ROOT)} ({total:.1f} วินาที)" + (f" — ยังไม่มีภาพ: {', '.join(missing)}" if missing else ""))
+
+async def main():
+    for v in A.variant.upper():
+        if v in "AB": await build(v)
+
+asyncio.run(main())
