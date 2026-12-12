@@ -78,7 +78,10 @@ def models(node, field):
     info = req(f"/object_info/{node}")
     if node not in info: return None  # ไม่มี node นี้ (เช่นยังไม่ได้ลง custom node)
     spec = info[node]["input"]["required"].get(field) or info[node]["input"].get("optional", {}).get(field)
-    return spec[0] if spec and isinstance(spec[0], list) else []
+    if not spec: return []
+    if isinstance(spec[0], list): return spec[0]                      # แบบเดิม: [[ชื่อ, ...], {...}]
+    if spec[0] == "COMBO" and len(spec) > 1: return spec[1].get("options", [])  # ComfyUI รุ่นใหม่
+    return []
 
 
 # ------------------------------------------------------------------ workflows
