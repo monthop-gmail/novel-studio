@@ -18,6 +18,12 @@ tools/       extract_chapters.py
 .claude/skills/  team skills (see pipeline below)
 ```
 
+## Repositories
+
+This folder holds two git repositories:
+- `.git` → `monthop-gmail/novel-studio` (**public**): the system only — this file, `.claude/skills/`, `tools/`, `bible/style-guide.md`, `README.md`. `.gitignore` is an allowlist (`/*` plus exceptions). Never add novel text to it.
+- `.git-content` → `monthop-gmail/novel-studio-content` (**private**): `source/`, `chapters/`, `bible/story-bible.md`, `bible/notes/`, `episodes/` (without `render/_work/`, `*.mp4`, `*.wav`, `*.mp3`). Use `tools/content-git.sh` (`sync [message]`, or any git subcommand, or `clone` on a new machine).
+
 ## Pipeline
 
 1. `python3 tools/extract_chapters.py` regenerates `chapters/` from the PDF.
