@@ -183,7 +183,7 @@ def cmd_gen(a):
     print("เลือกแบบที่ชอบแล้วคัดลอกเป็น img/<ID>.png (เช่น cp img_comfy/S01_123.png img/S01.png)")
 
 def cmd_upscale(a):
-    sd = sample_dir(a.ep); src_dir = os.path.join(sd, "img"); out = os.path.join(sd, "img_hd"); os.makedirs(out, exist_ok=True)
+    sd = sample_dir(a.ep); src_dir = os.path.join(sd, a.src); out = os.path.join(sd, a.dst); os.makedirs(out, exist_ok=True)
     have = models("UpscaleModelLoader", "model_name") or []
     if not have:
         sys.exit("เซิร์ฟเวอร์ยังไม่มีโมเดลขยายภาพใน models/upscale_models/ เช่น 4x-UltraSharp.pth หรือ RealESRGAN_x4plus.pth")
@@ -194,7 +194,7 @@ def cmd_upscale(a):
     print(f"ขยาย {len(ids)} ภาพ ด้วย {model} → กว้าง {a.width}px → {os.path.relpath(out, ROOT)}")
     for sid in ids:
         src = find_img(src_dir, sid)
-        if not src: print(f"  ข้าม {sid}: ไม่มีภาพใน img/"); continue
+        if not src: print(f"  ข้าม {sid}: ไม่มีภาพใน {a.src}/"); continue
         dst = os.path.join(out, f"{sid}.png")
         if os.path.exists(dst) and os.path.getmtime(dst) > os.path.getmtime(src) and not a.force:
             print(f"  ข้าม {sid}: ขยายไว้แล้ว (ใช้ --force เพื่อทำใหม่)"); continue
@@ -209,7 +209,7 @@ sub = ap.add_subparsers(dest="cmd", required=True)
 sub.add_parser("check")
 g = sub.add_parser("gen"); g.add_argument("ep"); g.add_argument("--ids"); g.add_argument("--n", type=int, default=2)
 g.add_argument("--model", choices=["flux", "sdxl"], default="flux"); g.add_argument("--seed", type=int)
-u = sub.add_parser("upscale"); u.add_argument("ep"); u.add_argument("--ids"); u.add_argument("--width", type=int, default=2560)
+u = sub.add_parser("upscale"); u.add_argument("ep"); u.add_argument("--src", default="img"); u.add_argument("--dst", default="img_hd"); u.add_argument("--ids"); u.add_argument("--width", type=int, default=2560)
 u.add_argument("--upscaler"); u.add_argument("--force", action="store_true")
 A = ap.parse_args()
 {"check": cmd_check, "gen": cmd_gen, "upscale": cmd_upscale}[A.cmd](A)

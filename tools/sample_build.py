@@ -18,10 +18,11 @@ import argparse, asyncio, hashlib, json, math, os, random, re, struct, subproces
 
 ap = argparse.ArgumentParser()
 ap.add_argument("ep"); ap.add_argument("--deps", required=True); ap.add_argument("--fonts", required=True)
-ap.add_argument("--variant", default="AB"); ap.add_argument("--music", default=None)
+ap.add_argument("--variant", default="AB"); ap.add_argument("--name", default="", help="ต่อท้ายชื่อไฟล์ผลลัพธ์ เช่น flux → EP01_sample_B_flux.mp4"); ap.add_argument("--music", default=None); ap.add_argument("--upto", default=None, help="ทำถึงคิวภาพนี้ เช่น S06"); ap.add_argument("--voice", default="plain", choices=["plain", "story"], help="story = ลีลานักเล่าเรื่อง: ช้าลง เสียงทุ้มขึ้น เว้นวรรคหายใจตามวลี เปิด/ปิดฉากช้า"); ap.add_argument("--jobs", type=int, default=1, help="เรนเดอร์ช็อตพร้อมกันกี่ตัว (ตามจำนวนคอร์)")
 ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ คั่นด้วย , ได้ หาตามลำดับ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
 ap.add_argument("--standins", default=None, help="โฟลเดอร์ภาพแทน ใช้เมื่อภาพจริงยังไม่มี")
 A = ap.parse_args()
+A.fonts = os.path.abspath(A.fonts)  # ffmpeg รันในโฟลเดอร์ _work: พาธสัมพัทธ์จะหาฟอนต์ไม่เจอ
 sys.path.insert(0, A.deps)
 import edge_tts
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
@@ -29,10 +30,16 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EP = f"{int(A.ep):02d}"
 SD = os.path.join(ROOT, "episodes", f"EP{EP}", "sample")
-IMGS = [os.path.join(ROOT, d) if not os.path.isabs(d) else d for d in A.img.split(",")] if A.img else [os.path.join(SD, "img")]
+def _imgdir(d):  # พาธสัมพัทธ์: ลองในโฟลเดอร์ sample ก่อน แล้วค่อยนับจากราก repo
+    if os.path.isabs(d): return d
+    return next((p for p in (os.path.join(SD, d), os.path.join(ROOT, d)) if os.path.isdir(p)), None) or sys.exit(f"ไม่พบโฟลเดอร์ภาพ {d}")
+IMGS = [_imgdir(d) for d in A.img.split(",")] if A.img else [os.path.join(SD, "img")]
 OUT = os.path.join(SD, "out"); WORK = os.path.join(OUT, "_work")
 os.makedirs(WORK, exist_ok=True)
 SHOTS = json.load(open(os.path.join(SD, "shots.json"), encoding="utf-8"))
+if A.upto:  # ตัดเฉพาะช่วงแรกจนถึงประโยคสุดท้ายของคิวภาพนี้ เช่น --upto S06
+    last = max(i for i, b in enumerate(SHOTS["beats"]) if b["a"] == A.upto)
+    SHOTS["beats"] = SHOTS["beats"][:last + 1]
 W, H, FPS, SR = 1920, 1080, 25, 24000
 XF = 0.6  # ความยาว crossfade ของแบบ B (วินาที)
 
@@ -66,18 +73,58 @@ async def tts(text, voice, rate, pitch):
 def silence(sec): return b"\x00\x00" * int(sec * SR)
 def dur(pcm): return len(pcm) / 2 / SR
 
+# ---- ลีลานักเล่าเรื่อง (--voice story) ----
+STORY_NARR = ("th-TH-NiwatNeural", -14, "-6Hz")   # ทุ้มขึ้น ช้าลงกว่าเดิม
+STORY_FEMALE = ("th-TH-PremwadeeNeural", -8, "-2Hz")
+STORY_MALE = ("th-TH-NiwatNeural", -4, "+6Hz")     # ตัวละครชาย (หนุ่ย อ้ายจั๋น ฯลฯ) ให้ต่างจากผู้เล่า
+def _phrases(text, minlen=34):
+    """แบ่งตามช่องว่างของประโยคไทย รวมวลีสั้นให้ยาวพอ จะได้หยุดหายใจเป็นช่วง ไม่ขาดทุกคำ"""
+    out, cur = [], ""
+    for w in text.split():
+        cur = f"{cur} {w}".strip()
+        if len(cur) >= minlen: out.append(cur); cur = ""
+    if cur:
+        if out and len(cur) < 12: out[-1] += " " + cur
+        else: out.append(cur)
+    return out
+
+async def story_voice(b, prev_sec, nxt):
+    narr = b["who"] == "บรรยาย"
+    voice, rate, pitch = STORY_NARR if narr else (STORY_FEMALE if b["who"] in FEMALE else STORY_MALE)
+    opening = narr and b["sec"] != prev_sec            # ประโยคเปิดฉาก: ช้าลง ให้คนดูตั้งหลัก
+    closing = narr and (nxt is None or nxt["sec"] != b["sec"])  # ประโยคปิดฉาก: ช้าลง ทิ้งท้าย
+    if opening or closing: rate -= 5
+    seg = b""
+    parts = [p.strip() for p in clean(b["text"]).split("…") if p.strip()]
+    for i, p in enumerate(parts):
+        if i: seg += silence(0.8)                       # "…" = เว้นจังหวะชวนลุ้น
+        chunks = _phrases(p) if narr else [p]
+        for j, c in enumerate(chunks):
+            if j: seg += silence(0.22)                  # หายใจระหว่างวลี
+            last = closing and i == len(parts) - 1 and j == len(chunks) - 1
+            seg += await tts(c, voice, f"{rate - (6 if last else 0):+d}%", pitch)
+    if closing: seg += silence(0.5)
+    return seg
+
 async def narration(variant):
     """คืน (pcm, [ (start, end) ต่อจังหวะ ])"""
     pcm, spans, t = b"", [], 0.6
     pcm += silence(0.6)
     prev_sec = None
-    for b in SHOTS["beats"]:
-        gap = 0.4 if variant == "A" else (1.0 if prev_sec is not None and b["sec"] != prev_sec else 0.55)
+    beats = SHOTS["beats"]
+    for bi, b in enumerate(beats):
+        nxt = beats[bi + 1] if bi + 1 < len(beats) else None
+        if A.voice == "story" and variant == "B":
+            gap = 1.4 if prev_sec is not None and b["sec"] != prev_sec else 0.75
+        else:
+            gap = 0.4 if variant == "A" else (1.0 if prev_sec is not None and b["sec"] != prev_sec else 0.55)
         if prev_sec is not None: pcm += silence(gap); t += gap
         start = t
         if variant == "A":
             v = VOICE_A.get(b["who"], VOICE_A["บรรยาย"])
             seg = await tts(clean(b["text"]), *v)
+        elif A.voice == "story":
+            seg = await story_voice(b, prev_sec, nxt)
         else:
             v = FEMALE_B if b["who"] in FEMALE else NARR_B
             parts = [p.strip() for p in clean(b["text"]).split("…") if p.strip()]
@@ -259,24 +306,32 @@ async def build(variant):
         shots = merged
 
     print(f"   {len(shots)} ช็อต, ยาว {total:.1f} วินาที — เรนเดอร์ภาพ…", flush=True)
-    clips, titles = [], []
+    clips, titles, todo = [], [], []
     for k, sh in enumerate(shots):
         d = sh["e"] - sh["s"] + (XF if variant == "B" and k < len(shots) - 1 else 0)
         src = image_path(sh["img"])
         args = (round(d, 3), sh.get("move", "push"), tuple(sh.get("focus", (0.5, 0.5))), sh.get("crop"), sh.get("fx"), variant == "B")
         sig = hashlib.sha1(repr((src, os.path.getmtime(src), args, "top" if args[3] else "")).encode()).hexdigest()[:12]
         out = f"{WORK}/clip_{sig}.mp4"  # จำคลิปไว้: เปลี่ยนภาพหรือค่าใดค่าหนึ่ง จะเรนเดอร์ใหม่เฉพาะช็อตนั้น
-        if not os.path.exists(out):
-            render_clip(src, out, args[0], args[1], args[2], args[3], args[4], grade=args[5])
+        if not os.path.exists(out) and out not in [t[1] for t in todo]: todo.append((src, out, args))
         clips.append((out, d))
         if sh.get("title"): titles.append((sh["s"] + 0.8, sh["e"] - 0.3, *sh["title"]))
+    # zoompan ใช้คอร์เดียว: เรนเดอร์หลายช็อตพร้อมกันตาม --jobs
+    from concurrent.futures import ThreadPoolExecutor
+    def _one(t):
+        src, out, a = t; tmp = out[:-4] + ".part.mp4"
+        render_clip(src, tmp, a[0], a[1], a[2], a[3], a[4], grade=a[5]); os.replace(tmp, out)
+    with ThreadPoolExecutor(max(1, A.jobs)) as ex:
+        for i, _ in enumerate(ex.map(_one, todo), 1):
+            if i % 10 == 0 or i == len(todo): print(f"     {i}/{len(todo)} ช็อต", flush=True)
 
-    video = f"{WORK}/video_{variant}.mp4"
+    # จำวิดีโอที่ต่อแล้ว: ช็อตเดิมทั้งหมด → ไม่ต้องต่อใหม่ (ขั้นนี้หนักสุดในคลิปยาว)
+    video = f"{WORK}/video_{variant}_" + hashlib.sha1(repr([c for c, _ in clips]).encode()).hexdigest()[:10] + ".mp4"
     if variant == "A":
         lst = f"{WORK}/clips_A.txt"
         open(lst, "w").write("".join(f"file '{os.path.basename(c)}'\n" for c, _ in clips))
-        run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", video])
-    else:
+        if not os.path.exists(video): run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", video])
+    elif not os.path.exists(video):
         inputs, fc, off, last = [], [], 0.0, "0:v"
         for c, _ in clips: inputs += ["-i", c]
         for k in range(1, len(clips)):
@@ -286,7 +341,8 @@ async def build(variant):
             last = lab
         fc.append(f"[{last}]fade=t=in:st=0:d=1.0,fade=t=out:st={total - 1.2:.3f}:d=1.2[v]")
         run(["ffmpeg", "-y", *inputs, "-filter_complex", ";".join(fc), "-map", "[v]",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", video])
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", video[:-4] + ".part.mp4"])
+        os.replace(video[:-4] + ".part.mp4", video)
 
     # เสียงประกอบ
     mix = f"{WORK}/mix_{variant}.wav"
@@ -307,7 +363,7 @@ async def build(variant):
              "-map", "[a]", mix])
 
     ass = f"{WORK}/subs_{variant}.ass"; write_ass(ass, spans, variant, titles)
-    final = os.path.join(OUT, f"EP{EP}_sample_{variant}.mp4")
+    final = os.path.join(OUT, f"EP{EP}_sample_{variant}{'_' + A.name if A.name else ''}.mp4")
     vf = f"ass={os.path.basename(ass)}:fontsdir={A.fonts}"
     cmd = ["ffmpeg", "-y", "-i", os.path.basename(video), "-i", os.path.basename(mix)]
     if variant == "B":
