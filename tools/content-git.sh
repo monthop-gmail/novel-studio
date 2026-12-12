@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 REMOTE=https://github.com/monthop-gmail/novel-studio-content.git
 G=(git --git-dir=.git-content --work-tree=.)
-CONTENT=(source chapters bible/story-bible.md bible/notes episodes)
+CONTENT=(source chapters bible/story-bible.md bible/notes bible/refs episodes)
 EXCLUDE=(':(exclude,glob)episodes/*/render/_work/**' ':(exclude,glob)**/*.mp4' ':(exclude,glob)**/*.wav' ':(exclude,glob)**/*.mp3')
 
 case "${1:-sync}" in

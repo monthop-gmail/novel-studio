@@ -20,10 +20,11 @@ ap = argparse.ArgumentParser()
 ap.add_argument("ep"); ap.add_argument("--deps", required=True); ap.add_argument("--fonts", required=True)
 ap.add_argument("--variant", default="AB"); ap.add_argument("--music", default=None)
 ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
+ap.add_argument("--standins", default=None, help="โฟลเดอร์ภาพแทน ใช้เมื่อภาพจริงยังไม่มี")
 A = ap.parse_args()
 sys.path.insert(0, A.deps)
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EP = f"{int(A.ep):02d}"
@@ -103,11 +104,32 @@ def music_pad(total):
     return bytes(out)
 
 # ------------------------------------------------------------------ ภาพ
-def find_img(sid):
+def find_img(sid, folder=None):
     for ext in ("png", "jpg", "jpeg", "webp"):
-        p = os.path.join(IMG, f"{sid}.{ext}")
+        p = os.path.join(folder or IMG, f"{sid}.{ext}")
         if os.path.exists(p): return p
     return None
+
+def trim_paper(path):
+    """ตัดขอบกระดาษขาวที่ภาพสีน้ำจาก AI มักมี ไม่งั้นขอบขาวจะโผล่ตอนเลื่อนกล้อง"""
+    out = f"{WORK}/trim_{hashlib.sha1(repr((path, os.path.getmtime(path))).encode()).hexdigest()[:12]}.png"
+    if os.path.exists(out): return out
+    im = Image.open(path).convert("RGB"); w, h = im.size
+    # พิกเซล "กระดาษ" = สว่างมากและแทบไม่มีสี
+    r_, g_, b_ = im.split()
+    lo = ImageChops.darker(ImageChops.darker(r_, g_), b_); hi = ImageChops.lighter(ImageChops.lighter(r_, g_), b_)
+    paper = ImageChops.multiply(lo.point(lambda v: 255 if v > 222 else 0),
+                                ImageChops.subtract(hi, lo).point(lambda v: 255 if v < 26 else 0))
+    def frac(box): return paper.crop(box).histogram()[255] / ((box[2] - box[0]) * (box[3] - box[1]))
+    def edge(n, box_at):
+        i = 0
+        while i < int(n * 0.08) and frac(box_at(i)) > 0.2: i += 1
+        return i
+    l = edge(w, lambda i: (i, 0, i + 1, h)); r = edge(w, lambda i: (w - 1 - i, 0, w - i, h))
+    t = edge(h, lambda i: (0, i, w, i + 1)); b = edge(h, lambda i: (0, h - 1 - i, w, h - i))
+    pad = int(min(w, h) * 0.01)
+    im.crop((l + pad, t + pad, w - r - pad, h - b - pad)).save(out)
+    return out
 
 def placeholder(sid):
     p = f"{WORK}/ph_{sid}.png"
@@ -122,7 +144,10 @@ def placeholder(sid):
     d.text((W / 2, H / 2 + 110), "(รอภาพจากทีม)", font=f2, fill=(240, 240, 240), anchor="mm")
     im.save(p); return p
 
-def image_path(sid): return find_img(sid) or placeholder(sid)
+def image_path(sid):
+    p = find_img(sid)
+    if p: return trim_paper(p)
+    return (A.standins and find_img(sid, A.standins)) or placeholder(sid)
 
 def paper_texture():
     p = f"{WORK}/paper.png"
@@ -152,7 +177,9 @@ def render_clip(path, out, seconds, move, focus=(0.5, 0.5), crop=None, fx=None, 
         x, y, w, h = crop
         vf.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
     # ขยาย 3 เท่าก่อน zoompan เพื่อให้การเคลื่อนลื่น ไม่สั่น
-    vf.append(f"scale={W*3}:{H*3}:force_original_aspect_ratio=increase,crop={W*3}:{H*3}")
+    # ช็อตครอปที่สูงกว่า 16:9: ตัดล่างมากกว่าบน (ใบหน้ามักอยู่บน)
+    ay = "(ih-oh)*0.15" if crop else "(ih-oh)/2"
+    vf.append(f"scale={W*3}:{H*3}:force_original_aspect_ratio=increase,crop={W*3}:{H*3}:(iw-ow)/2:{ay}")
     vf.append(zoompan(move, frames, focus))
     if grade:
         vf.append("eq=saturation=0.92:contrast=1.04:gamma=1.02,colorbalance=rs=0.04:gs=0.01:bs=-0.04")
@@ -236,7 +263,7 @@ async def build(variant):
         d = sh["e"] - sh["s"] + (XF if variant == "B" and k < len(shots) - 1 else 0)
         src = image_path(sh["img"])
         args = (round(d, 3), sh.get("move", "push"), tuple(sh.get("focus", (0.5, 0.5))), sh.get("crop"), sh.get("fx"), variant == "B")
-        sig = hashlib.sha1(repr((src, os.path.getmtime(src), args)).encode()).hexdigest()[:12]
+        sig = hashlib.sha1(repr((src, os.path.getmtime(src), args, "top" if args[3] else "")).encode()).hexdigest()[:12]
         out = f"{WORK}/clip_{sig}.mp4"  # จำคลิปไว้: เปลี่ยนภาพหรือค่าใดค่าหนึ่ง จะเรนเดอร์ใหม่เฉพาะช็อตนั้น
         if not os.path.exists(out):
             render_clip(src, out, args[0], args[1], args[2], args[3], args[4], grade=args[5])
