@@ -18,7 +18,7 @@ import argparse, asyncio, hashlib, json, math, os, random, re, struct, subproces
 
 ap = argparse.ArgumentParser()
 ap.add_argument("ep"); ap.add_argument("--deps", required=True); ap.add_argument("--fonts", required=True)
-ap.add_argument("--variant", default="AB"); ap.add_argument("--name", default="", help="ต่อท้ายชื่อไฟล์ผลลัพธ์ เช่น flux → EP01_sample_B_flux.mp4"); ap.add_argument("--music", default=None); ap.add_argument("--upto", default=None, help="ทำถึงคิวภาพนี้ เช่น S06"); ap.add_argument("--voice", default="plain", choices=["plain", "story"], help="story = ลีลานักเล่าเรื่อง: ช้าลง เสียงทุ้มขึ้น เว้นวรรคหายใจตามวลี เปิด/ปิดฉากช้า"); ap.add_argument("--jobs", type=int, default=1, help="เรนเดอร์ช็อตพร้อมกันกี่ตัว (ตามจำนวนคอร์)")
+ap.add_argument("--variant", default="AB"); ap.add_argument("--name", default="", help="ต่อท้ายชื่อไฟล์ผลลัพธ์ เช่น flux → EP01_sample_B_flux.mp4"); ap.add_argument("--music", default=None); ap.add_argument("--upto", default=None, help="ทำถึงคิวภาพนี้ เช่น S06"); ap.add_argument("--voice", default="plain", choices=["plain", "story"], help="story = ลีลานักเล่าเรื่อง: ช้าลง เสียงทุ้มขึ้น เว้นวรรคหายใจตามวลี เปิด/ปิดฉากช้า"); ap.add_argument("--tts", default="edge", choices=["edge", "minimax"], help="minimax = เสียงผู้บรรยายจากเสียงโคลนบน MiniMax (อ่าน MINIMAX_* จาก .env)"); ap.add_argument("--tts-only", action="store_true", help="สังเคราะห์เสียงลงแคชแล้วจบ (ใช้บนเครื่องที่มี key แล้วค่อยส่งแคชไปเรนเดอร์ที่อื่น)"); ap.add_argument("--jobs", type=int, default=1, help="เรนเดอร์ช็อตพร้อมกันกี่ตัว (ตามจำนวนคอร์)")
 ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ คั่นด้วย , ได้ หาตามลำดับ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
 ap.add_argument("--standins", default=None, help="โฟลเดอร์ภาพแทน ใช้เมื่อภาพจริงยังไม่มี")
 A = ap.parse_args()
@@ -94,6 +94,9 @@ async def story_voice(b, prev_sec, nxt):
     opening = narr and b["sec"] != prev_sec            # ประโยคเปิดฉาก: ช้าลง ให้คนดูตั้งหลัก
     closing = narr and (nxt is None or nxt["sec"] != b["sec"])  # ประโยคปิดฉาก: ช้าลง ทิ้งท้าย
     if opening or closing: rate -= 5
+    if narr and A.tts == "minimax":
+        seg = await tts_minimax(_mm_text(b["text"], True), 0.86 if (opening or closing) else 0.92)
+        return seg + (silence(0.5) if closing else b"")
     seg = b""
     parts = [p.strip() for p in clean(b["text"]).split("…") if p.strip()]
     for i, p in enumerate(parts):
@@ -105,6 +108,53 @@ async def story_voice(b, prev_sec, nxt):
             seg += await tts(c, voice, f"{rate - (6 if last else 0):+d}%", pitch)
     if closing: seg += silence(0.5)
     return seg
+
+# ---- MiniMax (เสียงโคลน) ----
+def _dotenv():
+    env = {}
+    p = os.path.join(ROOT, ".env")
+    if os.path.exists(p):
+        for l in open(p, encoding="utf-8"):
+            l = l.strip()
+            if l and not l.startswith("#") and "=" in l:
+                k, v = l.split("=", 1); env[k.strip()] = v.strip().strip('"').strip("'")
+    return {k: os.environ.get(k) or v for k, v in env.items()}
+
+async def tts_minimax(text, speed):
+    """ผู้บรรยายด้วยเสียงโคลน: text ใส่จุดหยุด <#x#> ได้ — เก็บแคชตาม (ข้อความ, voice, speed) ไม่ต้องใช้ key ถ้ามีแคชแล้ว"""
+    env = _dotenv(); vid = env.get("MINIMAX_VOICE_ID", ""); model = env.get("MINIMAX_MODEL") or "speech-2.6-hd"
+    tagf = f"{WORK}/minimax_voice.txt"  # เครื่องที่ไม่มี .env (เช่นเซิร์ฟเวอร์) ใช้แท็กนี้หาแคชเสียงเดิม
+    if vid: open(tagf, "w").write(f"{vid[-6:]} {model}")
+    tag = open(tagf).read().strip() if os.path.exists(tagf) else f"{vid[-6:]} {model}"
+    key = hashlib.sha1(repr(("minimax", text, tag, speed)).encode()).hexdigest()[:16]
+    mp3, wav = f"{WORK}/mm_{key}.mp3", f"{WORK}/mm_{key}.wav"
+    if not os.path.exists(wav):
+        import urllib.request
+        if not env.get("MINIMAX_API_KEY"): sys.exit("ไม่มี MINIMAX_API_KEY ใน .env (หรือยังไม่ได้สังเคราะห์เสียงลงแคช)")
+        body = {"model": model, "text": text, "stream": False, "language_boost": "Thai",
+                "voice_setting": {"voice_id": vid, "speed": speed, "vol": 1.0, "pitch": 0},
+                "audio_setting": {"sample_rate": 32000, "bitrate": 128000, "format": "mp3", "channel": 1}}
+        for attempt in range(5):
+            req = urllib.request.Request("https://api.minimax.io/v1/t2a_v2", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json", "Authorization": f"Bearer {env['MINIMAX_API_KEY']}"})
+            try:
+                r = json.load(urllib.request.urlopen(req, timeout=120))
+            except Exception as e:
+                if attempt == 4: raise
+                await asyncio.sleep(3 * (attempt + 1)); continue
+            br = r.get("base_resp") or {}
+            if br.get("status_code") != 0:
+                if br.get("status_code") in (1002, 1039) and attempt < 4: await asyncio.sleep(5 * (attempt + 1)); continue  # rate limit
+                sys.exit(f"MiniMax ตอบ: {br.get('status_code')} {br.get('status_msg')}")
+            open(mp3, "wb").write(bytes.fromhex(r["data"]["audio"])); break
+        run(["ffmpeg", "-y", "-i", mp3, "-ac", "1", "-ar", str(SR), wav])
+    with wave.open(wav) as w: return w.readframes(w.getnframes())
+
+def _mm_text(text, story):
+    """แปลงจังหวะเป็นจุดหยุดของ MiniMax: "…" = <#0.8#> และ (แบบเล่าเรื่อง) หายใจระหว่างวลี <#0.22#>"""
+    parts = [p.strip() for p in clean(text).split("…") if p.strip()]
+    if story: parts = [" <#0.22#> ".join(_phrases(p)) for p in parts]
+    return f" <#{0.8 if story else 0.45}#> ".join(parts)
 
 async def narration(variant):
     """คืน (pcm, [ (start, end) ต่อจังหวะ ])"""
@@ -125,6 +175,8 @@ async def narration(variant):
             seg = await tts(clean(b["text"]), *v)
         elif A.voice == "story":
             seg = await story_voice(b, prev_sec, nxt)
+        elif A.tts == "minimax" and b["who"] == "บรรยาย":
+            seg = await tts_minimax(_mm_text(b["text"], False), 0.95)
         else:
             v = FEMALE_B if b["who"] in FEMALE else NARR_B
             parts = [p.strip() for p in clean(b["text"]).split("…") if p.strip()]
@@ -283,6 +335,8 @@ async def build(variant):
     print(f"== แบบ {variant}: สังเคราะห์เสียง…", flush=True)
     pcm, spans, total = await narration(variant)
     narr = f"{WORK}/narr_{variant}.wav"; write_wav(narr, pcm)
+    if A.tts_only:
+        print(f"   เสียงลงแคชแล้ว ({total:.1f} วินาที) — ส่งโฟลเดอร์ {os.path.relpath(WORK, ROOT)} ไปเรนเดอร์ต่อได้"); return
 
     # วางช็อตบนไทม์ไลน์
     shots = []
