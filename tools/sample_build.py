@@ -19,7 +19,7 @@ import argparse, asyncio, hashlib, json, math, os, random, re, struct, subproces
 ap = argparse.ArgumentParser()
 ap.add_argument("ep"); ap.add_argument("--deps", required=True); ap.add_argument("--fonts", required=True)
 ap.add_argument("--variant", default="AB"); ap.add_argument("--music", default=None)
-ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
+ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ คั่นด้วย , ได้ หาตามลำดับ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
 ap.add_argument("--standins", default=None, help="โฟลเดอร์ภาพแทน ใช้เมื่อภาพจริงยังไม่มี")
 A = ap.parse_args()
 sys.path.insert(0, A.deps)
@@ -29,7 +29,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageFilter
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EP = f"{int(A.ep):02d}"
 SD = os.path.join(ROOT, "episodes", f"EP{EP}", "sample")
-IMG = A.img or os.path.join(SD, "img")
+IMGS = [os.path.join(ROOT, d) if not os.path.isabs(d) else d for d in A.img.split(",")] if A.img else [os.path.join(SD, "img")]
 OUT = os.path.join(SD, "out"); WORK = os.path.join(OUT, "_work")
 os.makedirs(WORK, exist_ok=True)
 SHOTS = json.load(open(os.path.join(SD, "shots.json"), encoding="utf-8"))
@@ -105,9 +105,10 @@ def music_pad(total):
 
 # ------------------------------------------------------------------ ภาพ
 def find_img(sid, folder=None):
-    for ext in ("png", "jpg", "jpeg", "webp"):
-        p = os.path.join(folder or IMG, f"{sid}.{ext}")
-        if os.path.exists(p): return p
+    for d in ([folder] if folder else IMGS):
+        for ext in ("png", "jpg", "jpeg", "webp"):
+            p = os.path.join(d, f"{sid}.{ext}")
+            if os.path.exists(p): return p
     return None
 
 def trim_paper(path):
