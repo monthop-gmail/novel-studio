@@ -20,6 +20,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("ep"); ap.add_argument("--deps", required=True); ap.add_argument("--fonts", required=True)
 ap.add_argument("--variant", default="AB"); ap.add_argument("--name", default="", help="ต่อท้ายชื่อไฟล์ผลลัพธ์ เช่น flux → EP01_sample_B_flux.mp4"); ap.add_argument("--music", default=None); ap.add_argument("--upto", default=None, help="ทำถึงคิวภาพนี้ เช่น S06"); ap.add_argument("--voice", default="plain", choices=["plain", "story"], help="story = ลีลานักเล่าเรื่อง: ช้าลง เสียงทุ้มขึ้น เว้นวรรคหายใจตามวลี เปิด/ปิดฉากช้า"); ap.add_argument("--tts", default="edge", choices=["edge", "minimax"], help="minimax = เสียงผู้บรรยายจากเสียงโคลนบน MiniMax (อ่าน MINIMAX_* จาก .env)"); ap.add_argument("--tts-only", action="store_true", help="สังเคราะห์เสียงลงแคชแล้วจบ (ใช้บนเครื่องที่มี key แล้วค่อยส่งแคชไปเรนเดอร์ที่อื่น)"); ap.add_argument("--jobs", type=int, default=1, help="เรนเดอร์ช็อตพร้อมกันกี่ตัว (ตามจำนวนคอร์)")
 ap.add_argument("--img", default=None, help="โฟลเดอร์ภาพ คั่นด้วย , ได้ หาตามลำดับ (ค่าเริ่มต้น episodes/EPNN/sample/img)")
+ap.add_argument("--vid", default=None, help="โฟลเดอร์คลิปวิดีโอ <ID>.webm/.mp4 (จาก comfy_gen.py i2v) ใช้แทนภาพนิ่งเมื่อมี")
 ap.add_argument("--standins", default=None, help="โฟลเดอร์ภาพแทน ใช้เมื่อภาพจริงยังไม่มี")
 A = ap.parse_args()
 A.fonts = os.path.abspath(A.fonts)  # ffmpeg รันในโฟลเดอร์ _work: พาธสัมพัทธ์จะหาฟอนต์ไม่เจอ
@@ -34,6 +35,7 @@ def _imgdir(d):  # พาธสัมพัทธ์: ลองในโฟล�
     if os.path.isabs(d): return d
     return next((p for p in (os.path.join(SD, d), os.path.join(ROOT, d)) if os.path.isdir(p)), None) or sys.exit(f"ไม่พบโฟลเดอร์ภาพ {d}")
 IMGS = [_imgdir(d) for d in A.img.split(",")] if A.img else [os.path.join(SD, "img")]
+VIDS = [_imgdir(d) for d in A.vid.split(",")] if A.vid else []
 OUT = os.path.join(SD, "out"); WORK = os.path.join(OUT, "_work")
 os.makedirs(WORK, exist_ok=True)
 SHOTS = json.load(open(os.path.join(SD, "shots.json"), encoding="utf-8"))
@@ -244,6 +246,12 @@ def placeholder(sid):
     d.text((W / 2, H / 2 + 110), "(รอภาพจากทีม)", font=f2, fill=(240, 240, 240), anchor="mm")
     im.save(p); return p
 
+def video_path(sid):
+    for d in VIDS:
+        for ext in ("webm", "mp4"):
+            p = os.path.join(d, f"{sid}.{ext}")
+            if os.path.exists(p): return p
+
 def image_path(sid):
     p = find_img(sid)
     if p: return trim_paper(p)
@@ -289,6 +297,26 @@ def render_clip(path, out, seconds, move, focus=(0.5, 0.5), crop=None, fx=None, 
             vf.append("eq=brightness='0.025*sin(2*PI*t*1.3)+0.015*sin(2*PI*t*4.7)':eval=frame")
     vf.append("format=yuv420p")
     run(["ffmpeg", "-y", "-loop", "1", "-i", path, "-vf", ",".join(vf), "-frames:v", str(frames),
+         "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", out])
+
+def render_vid(path, out, seconds, crop=None, fx=None, grade=False):
+    """คลิปจาก image-to-video: ยืดช้าลงได้ถึง 1.5 เท่าถ้าสั้นกว่าช็อต ที่เหลือค้างเฟรมสุดท้าย"""
+    frames = max(int(round(seconds * FPS)), 2)
+    vdur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                                capture_output=True, text=True).stdout.strip() or 0) or seconds
+    slow = min(max(seconds / vdur, 1.0), 1.5)
+    vf = [f"setpts={slow:.4f}*PTS", f"fps={FPS}"]
+    if crop:
+        x, y, w, h = crop
+        vf.append(f"crop=iw*{w}:ih*{h}:iw*{x}:ih*{y}")
+    vf.append(f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,crop={W}:{H}")
+    vf.append(f"tpad=stop_mode=clone:stop_duration={seconds:.2f}")
+    if grade:
+        vf.append("eq=saturation=0.92:contrast=1.04:gamma=1.02,colorbalance=rs=0.04:gs=0.01:bs=-0.04")
+        if fx == "sepia":
+            vf.append("colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=saturation=0.8")
+    vf.append("format=yuv420p")
+    run(["ffmpeg", "-y", "-i", path, "-an", "-vf", ",".join(vf), "-frames:v", str(frames),
          "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", out])
 
 # ------------------------------------------------------------------ ซับ
@@ -363,7 +391,7 @@ async def build(variant):
     clips, titles, todo = [], [], []
     for k, sh in enumerate(shots):
         d = sh["e"] - sh["s"] + (XF if variant == "B" and k < len(shots) - 1 else 0)
-        src = image_path(sh["img"])
+        src = video_path(sh["img"]) or image_path(sh["img"])
         args = (round(d, 3), sh.get("move", "push"), tuple(sh.get("focus", (0.5, 0.5))), sh.get("crop"), sh.get("fx"), variant == "B")
         sig = hashlib.sha1(repr((src, os.path.getmtime(src), args, "top" if args[3] else "")).encode()).hexdigest()[:12]
         out = f"{WORK}/clip_{sig}.mp4"  # จำคลิปไว้: เปลี่ยนภาพหรือค่าใดค่าหนึ่ง จะเรนเดอร์ใหม่เฉพาะช็อตนั้น
@@ -374,7 +402,9 @@ async def build(variant):
     from concurrent.futures import ThreadPoolExecutor
     def _one(t):
         src, out, a = t; tmp = out[:-4] + ".part.mp4"
-        render_clip(src, tmp, a[0], a[1], a[2], a[3], a[4], grade=a[5]); os.replace(tmp, out)
+        if src.endswith((".webm", ".mp4")): render_vid(src, tmp, a[0], a[3], a[4], grade=a[5])
+        else: render_clip(src, tmp, a[0], a[1], a[2], a[3], a[4], grade=a[5])
+        os.replace(tmp, out)
     with ThreadPoolExecutor(max(1, A.jobs)) as ex:
         for i, _ in enumerate(ex.map(_one, todo), 1):
             if i % 10 == 0 or i == len(todo): print(f"     {i}/{len(todo)} ช็อต", flush=True)

@@ -7,12 +7,16 @@
     python3 tools/comfy_gen.py check                    # ดูว่าเซิร์ฟเวอร์มีโมเดลอะไรบ้าง
     python3 tools/comfy_gen.py gen 01 [--ids S01,S02] [--n 3] [--model flux|sdxl]
     python3 tools/comfy_gen.py upscale 01 [--ids S00,S03] [--width 2560]
+    python3 tools/comfy_gen.py i2v 01 --ids S00,S01 [--src img_flux_hd] [--sec 5]
 
 gen      ค่าเริ่มต้นสร้างเฉพาะภาพที่ไม่มีตัวละคร (refs ว่างใน shots.json) เพราะ SDXL/Flux ยังคุมหน้าตัวละครไม่ได้
          ผลลัพธ์ → episodes/EPNN/sample/img_comfy/<ID>_<seed>.png  ให้ทีมเลือกแล้วคัดลอกไปเป็น img/<ID>.png
 upscale  ขยายภาพใน img/ ด้วยโมเดลขยายภาพ (4x-UltraSharp / RealESRGAN ฯลฯ) แล้วย่อเหลือกว้าง --width
          ผลลัพธ์ → episodes/EPNN/sample/img_hd/<ID>.png  (ไม่แตะไฟล์ต้นฉบับ)
          ใช้กับตัวประกอบ: sample_build.py 01 --img episodes/EP01/sample/img_hd,episodes/EP01/sample/img
+i2v      ทำภาพนิ่งให้ขยับด้วย Wan 2.2 TI2V 5B (ใบไม้ไหว ควัน แสงไฟ กล้องเคลื่อนช้า) ช็อตละ ~5 วินาที
+         ท่าทางของแต่ละภาพเขียนไว้ใน shots.json: images.<ID>.motion (ภาษาอังกฤษ) ถ้าไม่มีจะใช้ท่าขยับเบา ๆ ทั่วไป
+         ผลลัพธ์ → episodes/EPNN/sample/vid/<ID>.webm  แล้ว sample_build.py --vid vid จะใช้แทน zoompan
 
 ใช้แค่ไลบรารีมาตรฐานของ Python
 """
@@ -25,6 +29,11 @@ AUTH = os.environ.get("COMFY_AUTH", "")
 # ชื่อไฟล์โมเดลตาม ai-local-navi/comfyui/download-models.sh
 FLUX = {"unet": "flux1-schnell-Q4_K_S.gguf", "t5": "t5xxl_fp8_e4m3fn.safetensors", "clip_l": "clip_l.safetensors", "vae": "ae.safetensors"}
 SDXL = "sd_xl_base_1.0.safetensors"
+WAN = {"unet": "wan2.2_ti2v_5B_fp16.safetensors", "te": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "vae": "wan2.2_vae.safetensors"}
+WAN_NEG = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，"
+           "多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走, "
+           "text, watermark, morphing face, sudden cut, fast camera")
+WAN_MOTION = "subtle natural motion, gentle breeze, very slow steady camera push-in, calm atmosphere"
 GEN_W, GEN_H = 1344, 768  # ใกล้ 16:9 และหาร 64 ลงตัว
 
 
@@ -66,7 +75,8 @@ def run(workflow, timeout=900):
             if st.get("status_str") == "error":
                 msgs = [m for m in st.get("messages", []) if m[0] == "execution_error"]
                 sys.exit("ComfyUI ทำงานผิดพลาด: " + json.dumps(msgs, ensure_ascii=False)[:800])
-            outs = [i for o in h[pid].get("outputs", {}).values() for i in o.get("images", [])]
+            outs = [i for o in h[pid].get("outputs", {}).values() for v in o.values() if isinstance(v, list)
+                    for i in v if isinstance(i, dict) and "filename" in i]
             if outs:
                 i = outs[0]
                 q = urllib.parse.urlencode({"filename": i["filename"], "subfolder": i.get("subfolder", ""), "type": i.get("type", "output")})
@@ -109,6 +119,23 @@ def wf_sdxl(prompt, seed):
               "seed": seed, "steps": 28, "cfg": 6.5, "sampler_name": "dpmpp_2m", "scheduler": "karras", "denoise": 1.0}},
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["3", 0], "vae": ["4", 2]}},
         "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "novel-studio/gen"}},
+    }
+
+def wf_i2v(image_name, prompt, seed, w, h, length, steps):
+    return {
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": WAN["unet"], "weight_dtype": "default"}},
+        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": WAN["te"], "type": "wan"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": WAN["vae"]}},
+        "4": {"class_type": "LoadImage", "inputs": {"image": image_name}},
+        "5": {"class_type": "ImageScale", "inputs": {"image": ["4", 0], "upscale_method": "lanczos", "width": w, "height": h, "crop": "center"}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "7": {"class_type": "CLIPTextEncode", "inputs": {"text": WAN_NEG, "clip": ["2", 0]}},
+        "8": {"class_type": "Wan22ImageToVideoLatent", "inputs": {"vae": ["3", 0], "width": w, "height": h, "length": length, "batch_size": 1, "start_image": ["5", 0]}},
+        "9": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": 8.0}},
+        "10": {"class_type": "KSampler", "inputs": {"model": ["9", 0], "positive": ["6", 0], "negative": ["7", 0], "latent_image": ["8", 0],
+               "seed": seed, "steps": steps, "cfg": 5.0, "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0}},
+        "11": {"class_type": "VAEDecode", "inputs": {"samples": ["10", 0], "vae": ["3", 0]}},
+        "12": {"class_type": "SaveWEBM", "inputs": {"images": ["11", 0], "filename_prefix": "novel-studio/i2v", "codec": "vp9", "fps": 24.0, "crf": 16.0}},
     }
 
 def wf_upscale(image_name, model, width, src_w, src_h):
@@ -204,6 +231,29 @@ def cmd_upscale(a):
         open(dst, "wb").write(data)
         print(f"  ✓ {sid}: {w}×{h} → {png_size(dst)[0]}×{png_size(dst)[1]}  ({sec:.0f} วินาที)", flush=True)
 
+def cmd_i2v(a):
+    shots = load_shots(a.ep); sd = sample_dir(a.ep)
+    src_dir = os.path.join(sd, a.src); out = os.path.join(sd, a.dst); os.makedirs(out, exist_ok=True)
+    for key, node, field in (("unet", "UNETLoader", "unet_name"), ("te", "CLIPLoader", "clip_name"), ("vae", "VAELoader", "vae_name")):
+        if WAN[key] not in (models(node, field) or []): sys.exit(f"เซิร์ฟเวอร์ยังไม่มี {WAN[key]}")
+    length = int(round(a.sec * 24 / 4)) * 4 + 1  # Wan ต้องการ 4n+1 เฟรม ที่ 24fps
+    print(f"ทำวิดีโอ {len(a.ids.split(','))} ช็อต × {a.n} แบบ ยาว {length} เฟรม ({(length-1)/24:.1f} วินาที) {a.width}×{a.height} → {os.path.relpath(out, ROOT)}")
+    for sid in a.ids.split(","):
+        src = find_img(src_dir, sid)
+        if not src: print(f"  ข้าม {sid}: ไม่มีภาพใน {a.src}/"); continue
+        im = shots["images"].get(sid, {})
+        prompt = im.get("motion") or WAN_MOTION
+        tail = im["prompt"].replace(shots.get("style_prefix", ""), "").split(" 16:9")[0].strip() if im.get("prompt") else ""
+        prompt = f"{prompt}. Soft watercolor illustration, painterly, consistent style. {tail}"
+        name = upload(src)
+        for k in range(a.n):
+            dst = os.path.join(out, f"{sid}.webm" if a.n == 1 else f"{sid}_{k}.webm")
+            if os.path.exists(dst) and not a.force: print(f"  ข้าม {sid}: มีแล้ว (ใช้ --force เพื่อทำใหม่)"); continue
+            seed = a.seed + k if a.seed is not None else random.randint(0, 2**31 - 1)
+            data, sec = run(wf_i2v(name, prompt, seed, a.width, a.height, length, a.steps), timeout=3600)
+            open(dst + ".part", "wb").write(data); os.replace(dst + ".part", dst)
+            print(f"  ✓ {os.path.relpath(dst, ROOT)}  seed {seed}  ({sec:.0f} วินาที)", flush=True)
+
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 sub = ap.add_subparsers(dest="cmd", required=True)
 sub.add_parser("check")
@@ -211,5 +261,8 @@ g = sub.add_parser("gen"); g.add_argument("ep"); g.add_argument("--ids"); g.add_
 g.add_argument("--model", choices=["flux", "sdxl"], default="flux"); g.add_argument("--seed", type=int)
 u = sub.add_parser("upscale"); u.add_argument("ep"); u.add_argument("--src", default="img"); u.add_argument("--dst", default="img_hd"); u.add_argument("--ids"); u.add_argument("--width", type=int, default=2560)
 u.add_argument("--upscaler"); u.add_argument("--force", action="store_true")
+v = sub.add_parser("i2v"); v.add_argument("ep"); v.add_argument("--ids", required=True); v.add_argument("--src", default="img_flux_hd"); v.add_argument("--dst", default="vid")
+v.add_argument("--sec", type=float, default=5.0); v.add_argument("--width", type=int, default=1280); v.add_argument("--height", type=int, default=704)
+v.add_argument("--steps", type=int, default=20); v.add_argument("--n", type=int, default=1); v.add_argument("--seed", type=int); v.add_argument("--force", action="store_true")
 A = ap.parse_args()
-{"check": cmd_check, "gen": cmd_gen, "upscale": cmd_upscale}[A.cmd](A)
+{"check": cmd_check, "gen": cmd_gen, "upscale": cmd_upscale, "i2v": cmd_i2v}[A.cmd](A)
