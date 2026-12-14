@@ -50,3 +50,7 @@ Use `pdftotext -raw`. The `-layout` mode and the default mode both scramble Thai
 - `-raw` and `-layout` give the same number of non-empty lines per page. The extractor relies on this: it pairs the two outputs line by line and uses the indentation in `-layout` to detect paragraph starts. If the script aborts on a line-count mismatch, look for a raw line that contains only a combining mark.
 
 PyMuPDF and pypdf are not installed. The poppler CLI tools (`pdftotext`, `pdfinfo`) are.
+
+## เครื่องมือ AI ภายนอก
+
+การใช้ Gemini Enterprise (Veo, Nano Banana), meta.ai และเครื่องมือภายนอกอื่น ๆ ต้องเป็นไปตาม `AI-RULES.md` (ทีมเห็นชอบ 14 ธ.ค. 2569) งานรายฉากเปิดเป็น issue แบบฟอร์ม "งานฉาก" ใน repo เนื้อหา (`.github/ISSUE_TEMPLATE/scene-task.yml` อยู่ใน repo เนื้อหา ไม่อยู่ใน repo นี้)
